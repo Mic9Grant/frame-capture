@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Scrub • Frame-Accurate MP4 Player + Exports</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <script src="https://unpkg.com/gif.js@0.2.0/dist/gif.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
+        body { font-family: 'Inter', system-ui, sans-serif; }
+        video { max-height: 100%; max-width: 100%; box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.4); }
+        .progress-bar { height: 6px; background: #3f3f46; position: relative; cursor: pointer; border-radius: 9999px; }
+        .progress-fill { height: 100%; background: linear-gradient(to right, #3b82f6, #60a5fa); width: 0%; transition: width 0.05s linear; border-radius: 9999px; }
+        .progress-knob { position: absolute; width: 14px; height: 14px; background: white; border-radius: 50%; top: 50%; transform: translate(-50%, -50%); opacity: 0; transition: opacity 0.2s; box-shadow: 0 0 0 3px rgba(59,130,246,0.4); }
+        .progress-bar:hover .progress-knob { opacity: 1; }
+        .mark-in-marker, .mark-out-marker { position: absolute; top: 0; bottom: 0; width: 2px; pointer-events: none; }
+        .mark-in-marker { background: #10b981; }
+        .mark-out-marker { background: #f59e0b; }
+        .selection-region { position: absolute; top: 0; bottom: 0; background: rgba(16,185,129,0.25); pointer-events: none; }
+
+        /* Export panel */
+        #export-panel { transition: transform 0.3s cubic-bezier(0.4,0,0.2,1), opacity 0.3s; }
+        #export-panel.hidden-panel { transform: translateY(20px); opacity: 0; pointer-events: none; }
+
+        /* Control btn base */
+        .ctrl-btn {
+            display: flex; align-items: center; justify-content: center;
+            border-radius: 0.75rem; transition: all 0.15s;
+            white-space: nowrap;
+        }
+        .ctrl-btn:hover { background: rgba(255,255,255,0.08); }
+        .ctrl-btn:active { transform: scale(0.93); }
+
+        /* Export type buttons */
+        .exp-btn { padding: 6px 14px; border-radius: 10px; font-size: 12px; font-weight: 500; border: 1px solid; display: flex; align-items: center; gap: 6px; cursor: pointer; transition: all 0.15s; }
+        .exp-btn:active { transform: scale(0.95); }
+        .exp-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+        /* Scrollbar */
+        ::-webkit-scrollbar { width: 6px; } ::-webkit-scrollbar-track { background: transparent; } ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 9999px; }
+
+        /* Modal */
+        #export-modal { backdrop-filter: blur(8px); }
+    </style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 overflow-hidden select-none">
+<div class="flex h-screen">
+
+    <!-- ─── SIDEBAR ─── -->
+    <div class="w-72 bg-zinc-900 border-r border-zinc-800 flex flex-col shrink-0">
+        <div class="p-5 border-b border-zinc-800">
+            <div class="flex items-center gap-3">
+                <div class="w-9 h-9 bg-gradient-to-br from-blue-500 to-violet-500 rounded-2xl flex items-center justify-center text-white font-bold text-2xl">S</div>
+                <div>
+                    <h1 class="text-2xl font-semibold tracking-tighter">Scrub</h1>
+                    <p class="text-[10px] text-zinc-500 -mt-0.5">Frame-Accurate + Exports</p>
+                </div>
+            </div>
+        </div>
+
+        <div class="p-4">
+            <label id="upload-label" class="flex flex-col items-center justify-center border-2 border-dashed border-zinc-700 hover:border-blue-500 rounded-2xl p-7 cursor-pointer transition-all group active:scale-[0.985]">
+                <i class="fa-solid fa-cloud-arrow-up text-4xl text-zinc-400 group-hover:text-blue-400 mb-3 transition-colors"></i>
+                <span class="font-semibold text-sm text-zinc-200 group-hover:text-white">Drop .mp4 here</span>
+                <span class="text-xs text-zinc-500 mt-0.5">or click to browse</span>
+                <input type="file" id="file-input" accept="video/mp4" multiple class="hidden">
+            </label>
+        </div>
+
+        <div class="px-5 py-2 border-b border-zinc-800 flex items-center justify-between">
+            <span class="uppercase text-[10px] font-semibold tracking-widest text-zinc-500">Library</span>
+            <span id="video-count" class="bg-zinc-800 text-zinc-400 px-2 py-0.5 text-[10px] rounded-full font-mono">0</span>
+        </div>
+
+        <div id="video-list" class="flex-1 overflow-auto p-2 space-y-1"></div>
+
+        <div class="p-3 border-t border-zinc-800 text-[10px] text-zinc-500 flex justify-between items-center">
+            <span>100% local • No uploads</span>
+            <button onclick="clearLibrary()" title="Clear library" class="hover:text-red-400 transition-colors">
+                <i class="fa-solid fa-trash-can"></i>
+            </button>
+        </div>
+    </div>
+
+    <!-- ─── MAIN PLAYER ─── -->
+    <div class="flex-1 flex flex-col min-w-0">
+        <!-- Top bar -->
+        <div class="h-12 bg-zinc-900 border-b border-zinc-800 px-6 flex items-center">
+            <div id="current-filename" class="font-medium text-sm text-zinc-300 truncate">No video selected</div>
+        </div>
+
+        <!-- Video area -->
+        <div id="video-wrapper" class="flex-1 bg-black flex items-center justify-center relative overflow-hidden">
+
+            <!-- Empty state -->
+            <div id="empty-state" class="text-center pointer-events-none">
+                <div class="mx-auto w-24 h-24 bg-zinc-900/70 rounded-3xl flex items-center justify-center mb-6">
+                    <i class="fa-solid fa-film text-6xl text-zinc-700"></i>
+                </div>
+                <h2 class="text-2xl font-light text-zinc-500">Drop MP4 to start scrubbing</h2>
+            </div>
+
+            <video id="main-video" class="hidden" preload="metadata" style="max-height:calc(100vh - 200px)"></video>
+
+            <!-- Center play overlay (z-30 — only covers bare video) -->
+            <button id="center-play" onclick="togglePlayPause(event)"
+                class="hidden absolute inset-0 flex items-center justify-center z-30">
+                <div class="w-20 h-20 bg-white/10 backdrop-blur-xl rounded-2xl flex items-center justify-center border border-white/20 hover:scale-105 active:scale-95 transition-all">
+                    <i id="center-icon" class="fa-solid fa-play text-4xl text-white ml-1"></i>
+                </div>
+            </button>
+
+            <!-- Controls overlay — z-40 so it sits ABOVE center-play -->
+            <div id="controls-overlay"
+                class="hidden absolute bottom-0 left-0 right-0 z-40 bg-gradient-to-t from-black/95 via-black/70 to-transparent px-6 pb-6 pt-16">
+
+                <!-- Progress bar -->
+                <div class="relative mb-4">
+                    <div id="progress-container" class="progress-bar">
+                        <div class="selection-region" id="selection-region" style="display:none"></div>
+                        <div id="progress-fill" class="progress-fill"></div>
+                        <div id="mark-in-marker" class="mark-in-marker" style="display:none"></div>
+                        <div id="mark-out-marker" class="mark-out-marker" style="display:none"></div>
+                        <div id="progress-knob" class="progress-knob"></div>
+                    </div>
+                    <div id="hover-time" class="hidden absolute -top-9 bg-zinc-900 text-white text-xs px-2 py-1 rounded-lg font-mono pointer-events-none shadow-xl border border-zinc-700"></div>
+                </div>
+
+                <!-- Controls row -->
+                <div class="flex items-center gap-3 flex-wrap">
+
+                    <!-- Playback controls -->
+                    <button id="play-pause-btn" onclick="togglePlayPause(event)"
+                        class="ctrl-btn w-10 h-10 text-2xl text-white">
+                        <i class="fa-solid fa-play"></i>
+                    </button>
+
+                    <button onclick="skip(-10, event)" title="Back 10s" class="ctrl-btn w-9 h-9 text-lg text-zinc-400 hover:text-white">
+                        <i class="fa-solid fa-backward"></i>
+                    </button>
+                    <button onclick="skip(10, event)" title="Forward 10s" class="ctrl-btn w-9 h-9 text-lg text-zinc-400 hover:text-white">
+                        <i class="fa-solid fa-forward"></i>
+                    </button>
+
+                    <div class="flex items-center gap-1 border-l border-zinc-700 pl-3">
+                        <button onclick="stepFrame(-1, event)" title="Prev frame (,)" class="ctrl-btn w-9 h-9 text-lg text-zinc-400 hover:text-white">
+                            <i class="fa-solid fa-backward-step"></i>
+                        </button>
+                        <button onclick="stepFrame(1, event)" title="Next frame (.)" class="ctrl-btn w-9 h-9 text-lg text-zinc-400 hover:text-white">
+                            <i class="fa-solid fa-forward-step"></i>
+                        </button>
+                    </div>
+
+                    <!-- Volume -->
+                    <div class="flex items-center gap-2 border-l border-zinc-700 pl-3">
+                        <button id="volume-btn" onclick="toggleMute(event)" class="ctrl-btn w-8 h-8 text-base text-zinc-400 hover:text-white">
+                            <i class="fa-solid fa-volume-high"></i>
+                        </button>
+                        <input type="range" id="volume-slider" min="0" max="1" step="0.01" value="0.9"
+                            class="w-20 accent-blue-500 cursor-pointer">
+                    </div>
+
+                    <!-- Timecode -->
+                    <div class="border-l border-zinc-700 pl-3 font-mono text-xs text-zinc-400 leading-tight">
+                        <div id="timecode">0:00 / 0:00</div>
+                        <div id="framecode" class="text-blue-400">Frame 0 / 0</div>
+                        <div id="marks-display" class="text-emerald-400">In: — &nbsp;Out: —</div>
+                    </div>
+
+                    <!-- Spacer -->
+                    <div class="flex-1"></div>
+
+                    <!-- Speed + FPS -->
+                    <select id="speed-select" title="Playback speed"
+                        class="bg-zinc-800 border border-zinc-700 text-xs rounded-xl px-2 py-1.5 focus:outline-none focus:border-blue-500 cursor-pointer">
+                        <option value="0.25">0.25×</option>
+                        <option value="0.5">0.5×</option>
+                        <option value="0.75">0.75×</option>
+                        <option value="1" selected>1×</option>
+                        <option value="1.5">1.5×</option>
+                        <option value="2">2×</option>
+                    </select>
+
+                    <div class="flex items-center gap-1">
+                        <span class="text-[10px] text-zinc-500">FPS</span>
+                        <select id="fps-select"
+                            class="bg-zinc-800 border border-zinc-700 text-xs rounded-xl px-2 py-1.5 focus:outline-none focus:border-blue-500 cursor-pointer">
+                            <option value="23.976">23.976</option>
+                            <option value="24">24</option>
+                            <option value="25">25</option>
+                            <option value="29.97">29.97</option>
+                            <option value="30" selected>30</option>
+                            <option value="60">60</option>
+                        </select>
+                    </div>
+
+                    <!-- Export panel toggle -->
+                    <button onclick="toggleExportPanel(event)" id="export-toggle-btn"
+                        title="Export panel"
+                        class="ctrl-btn px-3 h-8 text-xs font-medium border border-zinc-600 hover:border-violet-500 hover:text-violet-300 text-zinc-300 gap-1.5">
+                        <i class="fa-solid fa-file-export text-xs"></i>
+                        Export
+                    </button>
+
+                    <!-- PiP / Fullscreen -->
+                    <button onclick="togglePiP(event)" title="Picture-in-Picture" class="ctrl-btn w-8 h-8 text-base text-zinc-400 hover:text-white border-l border-zinc-700 pl-0 ml-0">
+                        <i class="fa-solid fa-clone"></i>
+                    </button>
+                    <button onclick="toggleFullscreen(event)" title="Fullscreen (F)" class="ctrl-btn w-8 h-8 text-base text-zinc-400 hover:text-white">
+                        <i class="fa-solid fa-expand"></i>
+                    </button>
+                </div>
+            </div>
+
+            <!-- ─── EXPORT PANEL (floats above controls, z-50) ─── -->
+            <div id="export-panel"
+                class="hidden-panel hidden absolute bottom-0 left-0 right-0 z-50 bg-zinc-950/98 border-t border-zinc-700"
+                style="padding-bottom: 0;">
+
+                <div class="px-6 pt-4 pb-5">
+                    <div class="flex items-center justify-between mb-4">
+                        <h3 class="font-semibold text-sm text-white flex items-center gap-2">
+                            <i class="fa-solid fa-file-export text-violet-400"></i>
+                            Export
+                        </h3>
+                        <button onclick="closeExportPanel(event)" class="text-zinc-500 hover:text-white text-lg leading-none">&times;</button>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-5">
+
+                        <!-- Current Frame -->
+                        <div class="bg-zinc-900 rounded-2xl p-4 border border-zinc-800">
+                            <div class="flex items-center gap-2 mb-3">
+                                <i class="fa-solid fa-camera text-emerald-400 text-sm"></i>
+                                <span class="text-sm font-medium">Current Frame</span>
+                            </div>
+                            <p class="text-[11px] text-zinc-500 mb-3">Export the frame at the current playhead position.</p>
+                            <div class="flex gap-2 flex-wrap">
+                                <button onclick="exportFrame('png', event)" class="exp-btn border-emerald-700 text-emerald-300 hover:bg-emerald-950">
+                                    <i class="fa-solid fa-image"></i> PNG
+                                </button>
+                                <button onclick="exportFrame('jpeg', event)" class="exp-btn border-emerald-700 text-emerald-300 hover:bg-emerald-950">
+                                    <i class="fa-solid fa-image"></i> JPEG
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Selection Clip -->
+                        <div class="bg-zinc-900 rounded-2xl p-4 border border-zinc-800">
+                            <div class="flex items-center gap-2 mb-1">
+                                <i class="fa-solid fa-scissors text-violet-400 text-sm"></i>
+                                <span class="text-sm font-medium">Clip Selection</span>
+                            </div>
+                            <div class="flex items-center gap-3 mb-3">
+                                <button onclick="markIn(event)"
+                                    class="exp-btn border-emerald-700 text-emerald-300 hover:bg-emerald-950 text-[11px]">
+                                    <i class="fa-solid fa-bracket-curly-right rotate-180"></i> Mark In
+                                </button>
+                                <button onclick="markOut(event)"
+                                    class="exp-btn border-amber-700 text-amber-300 hover:bg-amber-950 text-[11px]">
+                                    <i class="fa-solid fa-bracket-curly-right"></i> Mark Out
+                                </button>
+                                <button onclick="clearMarks(event)"
+                                    class="text-[10px] text-red-500 hover:text-red-400 transition-colors ml-auto">
+                                    Clear
+                                </button>
+                            </div>
+                            <p class="text-[11px] text-zinc-500 mb-3">
+                                <span id="panel-marks-display">Set In &amp; Out points on the timeline, then export.</span>
+                            </p>
+                            <div class="flex gap-2 flex-wrap">
+                                <button onclick="exportSection('png', event)" id="export-png-btn"
+                                    class="exp-btn border-violet-700 text-violet-300 hover:bg-violet-950">
+                                    <i class="fa-solid fa-images"></i> PNGs
+                                </button>
+                                <button onclick="exportSection('jpeg', event)" id="export-jpeg-btn"
+                                    class="exp-btn border-violet-700 text-violet-300 hover:bg-violet-950">
+                                    <i class="fa-solid fa-images"></i> JPEGs
+                                </button>
+                                <button onclick="exportGif(event)" id="export-gif-btn"
+                                    class="exp-btn border-pink-700 text-pink-300 hover:bg-pink-950">
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i> GIF
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- GIF settings -->
+                    <div id="gif-settings" class="mt-3 bg-zinc-900 rounded-xl p-3 border border-zinc-800 flex items-center gap-4 text-xs text-zinc-400">
+                        <span class="font-medium text-zinc-300 shrink-0">GIF Options</span>
+                        <label class="flex items-center gap-1.5">
+                            FPS
+                            <select id="gif-fps-select" class="bg-zinc-800 border border-zinc-700 text-xs rounded-lg px-1.5 py-1 focus:outline-none ml-1 cursor-pointer">
+                                <option value="5">5</option>
+                                <option value="10" selected>10</option>
+                                <option value="15">15</option>
+                                <option value="24">24</option>
+                            </select>
+                        </label>
+                        <label class="flex items-center gap-1.5">
+                            Quality
+                            <select id="gif-quality-select" class="bg-zinc-800 border border-zinc-700 text-xs rounded-lg px-1.5 py-1 focus:outline-none ml-1 cursor-pointer">
+                                <option value="5">High</option>
+                                <option value="10" selected>Medium</option>
+                                <option value="20">Low (fast)</option>
+                            </select>
+                        </label>
+                        <label class="flex items-center gap-1.5">
+                            Scale
+                            <select id="gif-scale-select" class="bg-zinc-800 border border-zinc-700 text-xs rounded-lg px-1.5 py-1 focus:outline-none ml-1 cursor-pointer">
+                                <option value="1">100%</option>
+                                <option value="0.75">75%</option>
+                                <option value="0.5" selected>50%</option>
+                                <option value="0.25">25%</option>
+                            </select>
+                        </label>
+                        <span id="gif-est" class="text-zinc-600 ml-auto text-[10px] shrink-0"></span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ─── EXPORT PROGRESS MODAL ─── -->
+<div id="export-modal" class="hidden fixed inset-0 bg-black/85 flex items-center justify-center z-[200]">
+    <div class="bg-zinc-900 rounded-3xl p-8 w-full max-w-sm border border-zinc-800 shadow-2xl">
+        <div class="text-center">
+            <div id="export-modal-icon" class="text-4xl mb-4">🎬</div>
+            <div id="export-title" class="text-lg font-medium mb-6">Exporting…</div>
+            <div class="h-2 bg-zinc-800 rounded-full overflow-hidden mb-3">
+                <div id="export-bar" class="h-full bg-gradient-to-r from-violet-500 to-blue-500 rounded-full transition-all duration-200" style="width:0%"></div>
+            </div>
+            <div id="export-status" class="font-mono text-xs text-zinc-400">Preparing…</div>
+            <button onclick="cancelExport()" class="mt-5 text-xs text-zinc-600 hover:text-red-400 transition-colors">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    // ─── State ───────────────────────────────────────────────────────────────
+    let videos = [];
+    let currentIndex = -1;
+    let isDragging = false;
+    let wasPlayingBeforeSeek = false;
+    let video = null;
+    let currentFPS = 30;
+    let markInTime = null;
+    let markOutTime = null;
+    let exportCancelled = false;
+    let exportPanelOpen = false;
+
+    // ─── Helpers ─────────────────────────────────────────────────────────────
+    function formatTime(secs) {
+        if (!secs || isNaN(secs)) return "0:00";
+        const m = Math.floor(secs / 60);
+        const s = Math.floor(secs % 60);
+        return `${m}:${s < 10 ? '0' : ''}${s}`;
+    }
+
+    function formatTimeFull(secs) {
+        if (!secs || isNaN(secs)) return "0:00.000";
+        const m = Math.floor(secs / 60);
+        const s = Math.floor(secs % 60);
+        const ms = Math.round((secs % 1) * 1000);
+        return `${m}:${s < 10 ? '0' : ''}${s}.${ms < 100 ? (ms < 10 ? '00' : '0') : ''}${ms}`;
+    }
+
+    function stopProp(e) { if (e) { e.stopPropagation(); e.stopImmediatePropagation(); } }
+
+    // ─── Library ─────────────────────────────────────────────────────────────
+    function renderLibrary() {
+        const container = document.getElementById("video-list");
+        container.innerHTML = "";
+        document.getElementById("video-count").textContent = videos.length;
+        videos.forEach((vid, i) => {
+            const el = document.createElement("div");
+            el.className = `px-4 py-3 rounded-xl flex items-center gap-3 cursor-pointer transition-all hover:bg-zinc-800 ${i === currentIndex ? "bg-blue-950 border border-blue-500/60" : ""}`;
+            el.innerHTML = `
+                <div class="flex-1 min-w-0">
+                    <div class="text-xs font-medium text-white truncate">${vid.name}</div>
+                    <div class="text-[10px] text-zinc-500">${(vid.size / 1024 / 1024).toFixed(1)} MB</div>
+                </div>
+            `;
+            el.onclick = () => loadVideo(i);
+            container.appendChild(el);
+        });
+    }
+
+    function loadVideo(index) {
+        if (index < 0 || index >= videos.length) return;
+        currentIndex = index;
+        const vidData = videos[index];
+        document.getElementById("current-filename").textContent = vidData.name;
+        document.getElementById("empty-state").classList.add("hidden");
+
+        video = document.getElementById("main-video");
+        video.classList.remove("hidden");
+        video.src = vidData.url;
+
+        document.getElementById("controls-overlay").classList.remove("hidden");
+        document.getElementById("center-play").classList.remove("hidden");
+        renderLibrary();
+        markInTime = null;
+        markOutTime = null;
+        updateMarksDisplay();
+    }
+
+    function clearLibrary() {
+        videos.forEach(v => URL.revokeObjectURL(v.url));
+        videos = [];
+        currentIndex = -1;
+        if (video) { video.pause(); video.src = ""; }
+        document.getElementById("main-video").classList.add("hidden");
+        document.getElementById("empty-state").classList.remove("hidden");
+        document.getElementById("controls-overlay").classList.add("hidden");
+        document.getElementById("current-filename").textContent = "No video selected";
+        renderLibrary();
+    }
+
+    // ─── Playback ────────────────────────────────────────────────────────────
+    function togglePlayPause(e) {
+        stopProp(e);
+        if (!video || !video.src) return;
+        if (video.paused) {
+            video.play();
+        } else {
+            video.pause();
+        }
+    }
+
+    function skip(seconds, e) {
+        stopProp(e);
+        if (!video) return;
+        video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + seconds));
+    }
+
+    function stepFrame(direction, e) {
+        stopProp(e);
+        if (!video || !video.duration) return;
+        video.pause();
+        const fd = 1 / currentFPS;
+        let t = video.currentTime + direction * fd;
+        t = Math.round(t * currentFPS) / currentFPS;
+        video.currentTime = Math.max(0, Math.min(video.duration, t));
+    }
+
+    function toggleMute(e) {
+        stopProp(e);
+        if (!video) return;
+        video.muted = !video.muted;
+        const icon = document.getElementById("volume-btn").querySelector("i");
+        icon.className = `fa-solid ${video.muted ? 'fa-volume-xmark' : 'fa-volume-high'}`;
+    }
+
+    function togglePiP(e) {
+        stopProp(e);
+        if (!video) return;
+        if (document.pictureInPictureElement) document.exitPictureInPicture();
+        else if (video.requestPictureInPicture) video.requestPictureInPicture();
+    }
+
+    function toggleFullscreen(e) {
+        stopProp(e);
+        const wrapper = document.getElementById("video-wrapper");
+        if (!document.fullscreenElement) wrapper.requestFullscreen();
+        else document.exitFullscreen();
+    }
+
+    // ─── Progress ────────────────────────────────────────────────────────────
+    function updateProgress() {
+        if (!video || !video.duration) return;
+        const pct = (video.currentTime / video.duration) * 100;
+        document.getElementById("progress-fill").style.width = pct + "%";
+        document.getElementById("progress-knob").style.left = pct + "%";
+        document.getElementById("timecode").textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;
+        const cf = Math.round(video.currentTime * currentFPS);
+        const tf = Math.round(video.duration * currentFPS);
+        document.getElementById("framecode").textContent = `Frame ${cf} / ${tf}`;
+        updateMarkers();
+        updateGifEstimate();
+    }
+
+    function performSeek(percent) {
+        if (!video || !video.duration) return;
+        video.currentTime = Math.max(0, Math.min(video.duration, percent * video.duration));
+    }
+
+    function updateMarkers() {
+        if (!video || !video.duration) return;
+        const inM = document.getElementById("mark-in-marker");
+        const outM = document.getElementById("mark-out-marker");
+        const sel = document.getElementById("selection-region");
+
+        if (markInTime !== null) {
+            const pct = (markInTime / video.duration) * 100;
+            inM.style.display = "block";
+            inM.style.left = pct + "%";
+        } else {
+            inM.style.display = "none";
+        }
+        if (markOutTime !== null) {
+            const pct = (markOutTime / video.duration) * 100;
+            outM.style.display = "block";
+            outM.style.left = pct + "%";
+        } else {
+            outM.style.display = "none";
+        }
+        if (markInTime !== null && markOutTime !== null) {
+            const l = (markInTime / video.duration) * 100;
+            const w = ((markOutTime - markInTime) / video.duration) * 100;
+            sel.style.display = "block";
+            sel.style.left = l + "%";
+            sel.style.width = w + "%";
+        } else {
+            sel.style.display = "none";
+        }
+    }
+
+    // ─── Marks ───────────────────────────────────────────────────────────────
+    function markIn(e) {
+        stopProp(e);
+        if (!video) return;
+        markInTime = video.currentTime;
+        if (markOutTime !== null && markInTime >= markOutTime) markOutTime = null;
+        updateMarksDisplay();
+        updateMarkers();
+    }
+
+    function markOut(e) {
+        stopProp(e);
+        if (!video) return;
+        markOutTime = video.currentTime;
+        if (markInTime !== null && markOutTime <= markInTime) markInTime = null;
+        updateMarksDisplay();
+        updateMarkers();
+    }
+
+    function clearMarks(e) {
+        stopProp(e);
+        markInTime = null;
+        markOutTime = null;
+        updateMarksDisplay();
+        updateMarkers();
+    }
+
+    function updateMarksDisplay() {
+        const inStr = markInTime !== null ? formatTimeFull(markInTime) : "—";
+        const outStr = markOutTime !== null ? formatTimeFull(markOutTime) : "—";
+        const dur = (markInTime !== null && markOutTime !== null) ? ` · ${formatTimeFull(markOutTime - markInTime)}` : "";
+        document.getElementById("marks-display").textContent = `In: ${inStr}  Out: ${outStr}`;
+        document.getElementById("panel-marks-display").textContent =
+            (markInTime !== null && markOutTime !== null)
+                ? `${inStr} → ${outStr}${dur}`
+                : "Set In & Out points on the timeline, then export.";
+    }
+
+    function updateGifEstimate() {
+        if (!video || !video.duration) return;
+        if (markInTime === null || markOutTime === null) { document.getElementById("gif-est").textContent = ""; return; }
+        const fps = parseFloat(document.getElementById("gif-fps-select").value);
+        const frames = Math.ceil((markOutTime - markInTime) * fps);
+        document.getElementById("gif-est").textContent = `~${frames} frames`;
+    }
+
+    // ─── Export Panel ────────────────────────────────────────────────────────
+    function toggleExportPanel(e) {
+        stopProp(e);
+        exportPanelOpen ? closeExportPanel(e) : openExportPanel(e);
+    }
+
+    function openExportPanel(e) {
+        stopProp(e);
+        const panel = document.getElementById("export-panel");
+        panel.classList.remove("hidden");
+        // Force reflow then animate in
+        requestAnimationFrame(() => {
+            panel.classList.remove("hidden-panel");
+        });
+        exportPanelOpen = true;
+        document.getElementById("export-toggle-btn").classList.add("border-violet-500", "text-violet-300");
+        document.getElementById("controls-overlay").style.paddingBottom = "0";
+    }
+
+    function closeExportPanel(e) {
+        stopProp(e);
+        const panel = document.getElementById("export-panel");
+        panel.classList.add("hidden-panel");
+        setTimeout(() => panel.classList.add("hidden"), 300);
+        exportPanelOpen = false;
+        document.getElementById("export-toggle-btn").classList.remove("border-violet-500", "text-violet-300");
+    }
+
+    // ─── Frame Export ────────────────────────────────────────────────────────
+    function exportFrame(format, e) {
+        stopProp(e);
+        if (!video || video.readyState < 2) return alert("No frame loaded yet.");
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d").drawImage(video, 0, 0);
+        const ext = format === 'png' ? 'png' : 'jpg';
+        const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+        const a = document.createElement("a");
+        a.download = `frame-${Math.round(video.currentTime * currentFPS).toString().padStart(6,'0')}.${ext}`;
+        a.href = canvas.toDataURL(mime, 0.95);
+        a.click();
+    }
+
+    // ─── Section Export (PNG/JPEG zip) ───────────────────────────────────────
+    function cancelExport() {
+        exportCancelled = true;
+    }
+
+    async function exportSection(format, e) {
+        stopProp(e);
+        if (!video || markInTime === null || markOutTime === null || markInTime >= markOutTime) {
+            alert("Set both Mark In and Mark Out points first.");
+            return;
+        }
+        exportCancelled = false;
+
+        const isPng = format === 'png';
+        const ext = isPng ? 'png' : 'jpg';
+        const mime = isPng ? 'image/png' : 'image/jpeg';
+        const zip = new JSZip();
+
+        const step = 1 / currentFPS;
+        let t = Math.ceil(markInTime * currentFPS) / currentFPS;
+        const endT = Math.floor(markOutTime * currentFPS) / currentFPS;
+        const frameTimes = [];
+        while (t <= endT + 0.001) { frameTimes.push(t); t += step; }
+        if (frameTimes.length === 0) return;
+
+        showModal(`Exporting ${frameTimes.length} ${isPng ? 'PNG' : 'JPEG'} frames…`, '🖼');
+        const wasPlaying = !video.paused;
+        video.pause();
+
+        for (let i = 0; i < frameTimes.length; i++) {
+            if (exportCancelled) break;
+            video.currentTime = frameTimes[i];
+            await waitSeeked();
+
+            const canvas = document.createElement("canvas");
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            canvas.getContext("2d").drawImage(video, 0, 0);
+            const b64 = canvas.toDataURL(mime, 0.95).split(',')[1];
+            zip.file(`frame${String(i+1).padStart(5,'0')}.${ext}`, b64, {base64:true});
+
+            setModalProgress(i+1, frameTimes.length, `${i+1} / ${frameTimes.length} frames`);
+            await tick();
+        }
+
+        if (!exportCancelled) {
+            const blob = await zip.generateAsync({type:"blob"});
+            dlBlob(blob, `clip_${format}_${Math.round(markInTime)}s-${Math.round(markOutTime)}s.zip`);
+        }
+        hideModal();
+        if (wasPlaying) video.play();
+    }
+
+    // ─── GIF Export ──────────────────────────────────────────────────────────
+    async function exportGif(e) {
+        stopProp(e);
+        if (!video || markInTime === null || markOutTime === null || markInTime >= markOutTime) {
+            alert("Set both Mark In and Mark Out points first.");
+            return;
+        }
+        if (typeof GIF === 'undefined') {
+            alert("GIF library not loaded. Check your internet connection and reload.");
+            return;
+        }
+        exportCancelled = false;
+
+        const gifFps   = parseFloat(document.getElementById("gif-fps-select").value);
+        const quality  = parseInt(document.getElementById("gif-quality-select").value);
+        const scale    = parseFloat(document.getElementById("gif-scale-select").value);
+        const delay    = Math.round(1000 / gifFps);
+        const step     = 1 / gifFps;
+
+        let t = markInTime;
+        const frameTimes = [];
+        while (t <= markOutTime + 0.001) { frameTimes.push(t); t += step; }
+        if (frameTimes.length === 0) return;
+
+        const w = Math.round(video.videoWidth * scale);
+        const h = Math.round(video.videoHeight * scale);
+
+        showModal(`Building GIF — ${frameTimes.length} frames @ ${gifFps}fps…`, '🌈');
+        const wasPlaying = !video.paused;
+        video.pause();
+
+        // Capture frames first
+        const frames = [];
+        for (let i = 0; i < frameTimes.length; i++) {
+            if (exportCancelled) { hideModal(); if (wasPlaying) video.play(); return; }
+            video.currentTime = frameTimes[i];
+            await waitSeeked();
+
+            const canvas = document.createElement("canvas");
+            canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(video, 0, 0, w, h);
+            frames.push(canvas);
+
+            setModalProgress(i+1, frameTimes.length * 2, `Capturing frame ${i+1} / ${frameTimes.length}…`);
+            await tick();
+        }
+
+        if (wasPlaying) video.play();
+
+        // Encode
+        document.getElementById("export-status").textContent = "Encoding GIF… (this may take a moment)";
+        document.getElementById("export-title").textContent = "Encoding GIF";
+
+        await new Promise((resolve, reject) => {
+            const gif = new GIF({
+                workers: 2,
+                quality: quality,
+                width: w,
+                height: h,
+                workerScript: 'https://unpkg.com/gif.js@0.2.0/dist/gif.worker.js'
+            });
+
+            frames.forEach(canvas => gif.addFrame(canvas, {delay, copy: true}));
+
+            gif.on('progress', p => {
+                const pct = 50 + Math.round(p * 50);
+                document.getElementById("export-bar").style.width = pct + "%";
+                document.getElementById("export-status").textContent = `Encoding… ${Math.round(p*100)}%`;
+            });
+
+            gif.on('finished', blob => {
+                dlBlob(blob, `clip_${Math.round(markInTime)}s-${Math.round(markOutTime)}s.gif`);
+                resolve();
+            });
+
+            gif.on('error', err => reject(err));
+            gif.render();
+        }).catch(err => {
+            console.error("GIF error:", err);
+            alert("GIF encoding failed: " + err);
+        });
+
+        hideModal();
+    }
+
+    // ─── Modal helpers ───────────────────────────────────────────────────────
+    function showModal(title, icon) {
+        document.getElementById("export-title").textContent = title;
+        document.getElementById("export-modal-icon").textContent = icon || "🎬";
+        document.getElementById("export-bar").style.width = "0%";
+        document.getElementById("export-status").textContent = "Preparing…";
+        document.getElementById("export-modal").classList.remove("hidden");
+    }
+
+    function setModalProgress(done, total, label) {
+        const pct = Math.round((done / total) * 100);
+        document.getElementById("export-bar").style.width = pct + "%";
+        document.getElementById("export-status").textContent = label + ` • ${pct}%`;
+    }
+
+    function hideModal() {
+        document.getElementById("export-modal").classList.add("hidden");
+        document.getElementById("export-bar").style.width = "0%";
+    }
+
+    // ─── Misc helpers ────────────────────────────────────────────────────────
+    function waitSeeked() {
+        return new Promise(resolve => {
+            if (video.seeking) {
+                const h = () => { video.removeEventListener('seeked', h); resolve(); };
+                video.addEventListener('seeked', h);
+            } else {
+                resolve();
+            }
+        });
+    }
+
+    function tick() { return new Promise(r => setTimeout(r, 0)); }
+
+    function dlBlob(blob, filename) {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+
+    // ─── Init ────────────────────────────────────────────────────────────────
+    function init() {
+        video = document.getElementById("main-video");
+
+        // File input
+        const fileInput = document.getElementById("file-input");
+        const uploadLabel = document.getElementById("upload-label");
+        uploadLabel.addEventListener("click", e => { e.stopPropagation(); fileInput.click(); });
+        fileInput.addEventListener("change", e => {
+            Array.from(e.target.files).forEach(f => {
+                if (f.type === "video/mp4" || f.name.toLowerCase().endsWith(".mp4"))
+                    videos.push({name: f.name, url: URL.createObjectURL(f), size: f.size});
+            });
+            renderLibrary();
+            if (videos.length === 1) loadVideo(0);
+            fileInput.value = "";
+        });
+
+        // Drag & drop on video area
+        const wrapper = document.getElementById("video-wrapper");
+        wrapper.addEventListener("dragover", e => { e.preventDefault(); wrapper.style.background = "#1c1c1e"; });
+        wrapper.addEventListener("dragleave", () => { wrapper.style.background = ""; });
+        wrapper.addEventListener("drop", e => {
+            e.preventDefault(); wrapper.style.background = "";
+            Array.from(e.dataTransfer.files).forEach(f => {
+                if (f.type === "video/mp4" || f.name.toLowerCase().endsWith(".mp4"))
+                    videos.push({name: f.name, url: URL.createObjectURL(f), size: f.size});
+            });
+            renderLibrary();
+            if (videos.length > 0 && currentIndex === -1) loadVideo(0);
+        });
+
+        // Progress bar scrubbing
+        const progressContainer = document.getElementById("progress-container");
+        const hoverTimeEl = document.getElementById("hover-time");
+
+        progressContainer.addEventListener("mousedown", e => {
+            e.stopPropagation();
+            isDragging = true;
+            wasPlayingBeforeSeek = !video.paused;
+            if (!video.paused) video.pause();
+            const rect = progressContainer.getBoundingClientRect();
+            performSeek((e.clientX - rect.left) / rect.width);
+        });
+
+        document.addEventListener("mousemove", e => {
+            if (isDragging && video) {
+                const rect = progressContainer.getBoundingClientRect();
+                performSeek(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)));
+            }
+            if (!isDragging && progressContainer.matches(":hover") && video && video.duration) {
+                const rect = progressContainer.getBoundingClientRect();
+                const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                hoverTimeEl.textContent = formatTimeFull(pct * video.duration);
+                hoverTimeEl.style.left = (e.clientX - rect.left - 20) + "px";
+                hoverTimeEl.classList.remove("hidden");
+            } else if (!isDragging) {
+                hoverTimeEl.classList.add("hidden");
+            }
+        });
+
+        document.addEventListener("mouseup", () => {
+            if (isDragging) {
+                if (wasPlayingBeforeSeek && video) video.play();
+                isDragging = false;
+            }
+        });
+
+        // Video events
+        video.addEventListener("timeupdate", updateProgress);
+        video.addEventListener("loadedmetadata", updateProgress);
+        video.addEventListener("play", () => {
+            document.getElementById("play-pause-btn").innerHTML = `<i class="fa-solid fa-pause"></i>`;
+            document.getElementById("center-icon").className = "fa-solid fa-pause text-4xl text-white";
+        });
+        video.addEventListener("pause", () => {
+            document.getElementById("play-pause-btn").innerHTML = `<i class="fa-solid fa-play"></i>`;
+            document.getElementById("center-icon").className = "fa-solid fa-play text-4xl text-white ml-1";
+        });
+
+        // Volume / speed / fps
+        document.getElementById("volume-slider").addEventListener("input", e => { e.stopPropagation(); if (video) video.volume = +e.target.value; });
+        document.getElementById("speed-select").addEventListener("change", e => { e.stopPropagation(); if (video) video.playbackRate = +e.target.value; });
+        document.getElementById("fps-select").addEventListener("change", e => { e.stopPropagation(); currentFPS = parseFloat(e.target.value); updateProgress(); });
+        document.getElementById("gif-fps-select").addEventListener("change", updateGifEstimate);
+
+        // Keyboard shortcuts
+        document.addEventListener("keydown", e => {
+            if (["INPUT","SELECT","TEXTAREA"].includes(document.activeElement.tagName)) return;
+            switch (e.key.toLowerCase()) {
+                case " ": case "k": e.preventDefault(); togglePlayPause(); break;
+                case "arrowright": skip(10); break;
+                case "arrowleft": skip(-10); break;
+                case ",": e.preventDefault(); stepFrame(-1); break;
+                case ".": e.preventDefault(); stepFrame(1); break;
+                case "f": toggleFullscreen(); break;
+                case "m": toggleMute(); break;
+                case "i": markIn(); break;
+                case "o": markOut(); break;
+            }
+        });
+
+        renderLibrary();
+    }
+
+    window.onload = init;
+</script>
+</body>
+</html>
